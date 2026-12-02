@@ -2287,7 +2287,7 @@ function dibujaOnda(){
 requestAnimationFrame(dibujaOnda);
 
 /* ---------- Versión ---------- */
-const VERSION = '70', FECHA_VERSION = '01-12-2026';   // cambiar en cada versión nueva
+const VERSION = '74', FECHA_VERSION = '02-12-2026';   // cambiar en cada versión nueva
 $('version').textContent = `Versión ${VERSION} · ${FECHA_VERSION}`;
 
 /* ---------- Resaltado de la emisora que suena ---------- */
@@ -2688,7 +2688,8 @@ const guardaListas = () => { try { localStorage.setItem('radio.listas', JSON.str
 const guardaLibPos = () => { try { localStorage.setItem('radio.libpos', JSON.stringify(libPos)); } catch(e){} };
 const FAVCAN = 'Mis canciones';                                    // la lista de las ★
 const esLibro = ruta => /^audiolibros\//i.test(ruta);
-const musUrl = ruta => '/music/' + ruta.split('/').map(encodeURIComponent).join('/');
+const urlAlt = new Map();                                          // rutas que solo se encuentran escritas de otra forma (tildes)
+const musUrl = ruta => urlAlt.get(ruta) || '/music/' + ruta.split('/').map(encodeURIComponent).join('/');
 const musTitulo = ruta => ruta.split('/').pop().replace(/\.[^.]+$/, '');
 const musNombre = a => a.replace(/\bAC_DC\b/i, 'AC/DC').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
 const musArtista = ruta => esLibro(ruta) ? musNombre(ruta.split('/')[1] || 'Audiolibro') : musNombre(ruta.split('/')[0]);
@@ -2893,7 +2894,9 @@ function tocaMus(){
       if (p && !p.fin && p.t > 5 && musActual === ruta) audio.currentTime = Math.max(0, p.t - 3);
     });
   }
-  audio.play().catch(() => {});
+  audio.play().catch(e => { if (e && e.name !== 'AbortError' && musActual === ruta){ setStatus('No arranca: ' + (e.name || 'error') + (e.name === 'NotAllowedError' ? ' · toca ▶' : ''), 'err'); if (e.name === 'NotSupportedError') diagnosticaAudio(ruta); } });
+  clearTimeout(vigiaMus);
+  vigiaMus = setTimeout(() => { if (musActual === ruta && playingRec && audio.readyState < 3 && !audio.error) setStatus('Tarda mucho en cargar (estado ' + audio.readyState + ', red ' + audio.networkState + '). Mira si el NAS responde.', 'err'); }, 20000);
   const tit = musTitulo(ruta), art = musArtista(ruta);
   $('pName').textContent = tit;
   $('pBtn').disabled = false;
@@ -2997,7 +3000,54 @@ audioNormal.addEventListener('ended', () => {
   if (esLibro(musActual)){ libPos[musActual] = {t: 0, fin: true}; guardaLibPos(); if (musPos >= musCola.length - 1){ setStatus('Audiolibro terminado'); return; } }
   musSig(1);                                                      // al acabar, la siguiente
 });
-audioNormal.addEventListener('error', () => { if (musActual && playingRec && audio.getAttribute('src')) setTimeout(() => { if (musActual) musSig(1); }, 1500); }); // si una falla, salta
+let vigiaMus = null;
+async function diagnosticaAudio(ruta){
+  const ext = (ruta.match(/\.([^./]+)$/) || [, '?'])[1].toLowerCase();
+  const url = r => '/music/' + r.split('/').map(encodeURIComponent).join('/');
+  let det, st = 0;
+  try {
+    const r = await fetch(url(ruta), {method: 'HEAD', cache: 'no-store'}); st = r.status;
+    const len = +r.headers.get('content-length') || 0;
+    det = 'HTTP ' + r.status + ' · ' + (r.headers.get('content-type') || 'sin tipo') + (len ? ' · ' + Math.round(len / 1048576) + ' MB' : '');
+  } catch(e){ det = 'el NAS no responde'; }
+  if (st === 404){
+    // Puede ser cosa de mayúsculas (Audiolibros / audiolibros) o de las tildes (Á escrita de dos formas): se prueban las variantes
+    const partes = ruta.split('/'), p0 = partes[0], cap = x => x.charAt(0).toUpperCase() + x.slice(1).toLowerCase();
+    const cands = [];
+    for (const pr of [p0, cap(p0), p0.toLowerCase()]) for (const f of ['NFC', 'NFD']){
+      const c = [pr, ...partes.slice(1)].join('/').normalize(f);
+      if (c !== ruta && !cands.includes(c)) cands.push(c);
+    }
+    for (const alt of cands){
+      try {
+        const r = await fetch(url(alt), {method: 'HEAD', cache: 'no-store'});
+        if (r.ok){
+          urlAlt.set(ruta, url(alt));
+          if (musActual === ruta){ audio.src = url(alt); audio.play().catch(() => {}); setStatus('Cargando audiolibro…'); }
+          return;
+        }
+      } catch(e){}
+    }
+    if (musActual === ruta) setStatus('No encuentro el archivo en el NAS: /music/' + ruta, 'err');
+    return;
+  }
+  if (musActual === ruta) setStatus('No suena: archivo .' + ext + ' · ' + det, 'err');
+}
+function textoErrorAudio(){
+  const c = audio.error ? audio.error.code : 0;
+  const t = c === 4 ? 'No se puede oír este archivo (formato no admitido o no está en el NAS)'
+          : c === 3 ? 'El archivo está dañado o no se puede decodificar'
+          : c === 2 ? 'Se cortó la conexión con el NAS (revisa el wifi o WireGuard)'
+          : c === 1 ? 'Carga cancelada' : 'No se pudo cargar el audio';
+  return t + ' · código ' + c;
+}
+audioNormal.addEventListener('error', () => {
+  if (!(musActual && playingRec && audio === audioNormal && audio.getAttribute('src'))) return;
+  clearTimeout(vigiaMus);
+  setStatus(textoErrorAudio(), 'err'); diagnosticaAudio(musActual);
+  if (esLibro(musActual)) return;                                   // un audiolibro no salta solo: así ves el aviso
+  setTimeout(() => { if (musActual) musSig(1); }, 1500);            // si una canción falla, salta a la siguiente
+});
 let musTimer;
 $('qMus').addEventListener('input', () => { clearTimeout(musTimer); musTimer = setTimeout(verArtistas, 350); });
 // ⏮ ⏭ de la pantalla de bloqueo y de los auriculares: con tu música, cambian de canción
